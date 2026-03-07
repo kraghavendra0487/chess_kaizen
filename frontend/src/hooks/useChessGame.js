@@ -330,6 +330,7 @@ export const useChessGame = () => {
   const [blackAI, setBlackAI] = useState(false);
   const [orientation, setOrientation] = useState('white');
   const [analysis, setAnalysis] = useState([]);
+  const [pipelineData, setPipelineData] = useState([]);
   const [enPassantTarget, setEnPassantTarget] = useState(null);
   const [gameOver, setGameOver] = useState(false);
 
@@ -372,6 +373,10 @@ export const useChessGame = () => {
   }, []);
 
   const analyzePosition = useCallback(async (pos, t, cr, ep, idx) => {
+    // Prevent duplicate analysis if already complete (has score and lines)
+    const currentA = analysis[idx];
+    if (currentA && currentA.score && currentA.lines && currentA.lines.length > 0) return;
+
     const fen = positionToFEN(pos, t, cr, ep);
     
     // Check for terminal state using chess.js
@@ -379,11 +384,8 @@ export const useChessGame = () => {
     if (checker.isGameOver()) {
       let score;
       if (checker.isCheckmate()) {
-        // The side whose turn it is has been checkmated.
-        // We use value: 0 to indicate Mate in 0.
         score = { type: 'mate', value: 0 };
       } else {
-        // Draw (stalemate, threefold repetition, etc.)
         score = { type: 'cp', value: 0 };
       }
       setAnalysis(a => {
@@ -394,33 +396,51 @@ export const useChessGame = () => {
       return;
     }
 
-    // Skip analysis for starting or empty position and default to 0.0
-    const isStartingFEN = fen === 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    // Skip analysis ONLY for empty positions
     const isEmptyFEN = fen.startsWith('8/8/8/8/8/8/8/8');
-    
-    if (isStartingFEN || isEmptyFEN) {
+    if (isEmptyFEN) {
+      const defaultAnalysis = { score: { type: 'cp', value: 0 }, depth: 0, lines: [] };
       setAnalysis(a => {
         const next = [...a];
-        next[idx] = { score: { type: 'cp', value: 0 }, depth: 0, lines: [] };
+        next[idx] = defaultAnalysis;
         return next;
       });
       return;
     }
 
     try {
-      const res = await fetch('http://localhost:5000/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fen, multipv: 3 })
-      });
-      const data = await res.json();
+      const moveAtThisPos = history[idx] || null;
+      const played_move = moveAtThisPos ? moveAtThisPos.uci : null;
+
+      // Run both fetches in parallel
+      const [aRes, pRes] = await Promise.all([
+        fetch('http://localhost:5000/api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fen, depth: 18, multipv: 5, played_move })
+        }),
+        fetch('http://localhost:5000/ai/pipeline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fen })
+        })
+      ]);
+
+      const [aData, pData] = await Promise.all([aRes.json(), pRes.json()]);
+
       setAnalysis(a => {
         const next = [...a];
-        next[idx] = data;
+        next[idx] = aData;
+        return next;
+      });
+
+      setPipelineData(p => {
+        const next = [...p];
+        next[idx] = pData;
         return next;
       });
     } catch (e) {
-      console.log('Analysis error', e);
+      console.log('Analysis/Pipeline error', e);
     }
   }, [positionToFEN]);
 
@@ -438,16 +458,31 @@ export const useChessGame = () => {
 
   useEffect(() => {
     const entry = timeline[navIndex];
-    if (entry) {
-      setPosition(entry.position);
-      setTurn(entry.turn);
-      setCastling(entry.castling);
-      setEnPassantTarget(entry.enPassantTarget);
-      
-      // Trigger analysis for historical moves if missing
-      if (!analysis[navIndex]) {
-        analyzePosition(entry.position, entry.turn, entry.castling, entry.enPassantTarget, navIndex);
-      }
+    if (!entry) return;
+
+    // Restore board state synchronization
+    setPosition(entry.position);
+    setTurn(entry.turn);
+    setCastling(entry.castling);
+    setEnPassantTarget(entry.enPassantTarget);
+
+    // Priority 1: Analyze current view if missing or incomplete (no MultiPV lines)
+    const currentA = analysis[navIndex];
+    const isComplete = currentA && currentA.score && currentA.lines && currentA.lines.length > 0;
+    
+    if (!isComplete) {
+      analyzePosition(entry.position, entry.turn, entry.castling, entry.enPassantTarget, navIndex);
+    }
+
+    // Priority 2: Background scan for any missing or incomplete analysis in history
+    const missingIdx = timeline.findIndex((_, idx) => {
+      const a = analysis[idx];
+      return !(a && a.score && a.lines && a.lines.length > 0);
+    });
+    
+    if (missingIdx !== -1 && missingIdx !== navIndex) {
+      const missingEntry = timeline[missingIdx];
+      analyzePosition(missingEntry.position, missingEntry.turn, missingEntry.castling, missingEntry.enPassantTarget, missingIdx);
     }
   }, [navIndex, timeline, analyzePosition, analysis]);
 
@@ -465,12 +500,16 @@ export const useChessGame = () => {
     const nextCastling = computeCastlingUpdate(castling, piece, from, nextPos);
     
     let san = '';
+    let lan = '';
     if (piece[1] === 'K' && Math.abs(FILES.indexOf(from[0]) - FILES.indexOf(to[0])) === 2) {
       san = to[0] === 'g' ? 'O-O' : 'O-O-O';
+      lan = san;
     } else {
       const pLetter = piece[1] === 'P' ? '' : piece[1];
-      const captureMark = (captured || epCapture) ? 'x' : '';
+      const isCapture = captured || epCapture;
+      const captureMark = isCapture ? 'x' : '';
       san = `${pLetter}${captureMark}${to}`;
+      lan = `${pLetter}${from}${isCapture ? 'x' : '-'}${to}${promoteTo ? '=' + promoteTo : ''}`;
     }
 
     const nextTurn = turn === 'w' ? 'b' : 'w';
@@ -483,7 +522,12 @@ export const useChessGame = () => {
     setCastling(nextCastling);
     setTurn(nextTurn);
     setEnPassantTarget(nextEP);
-    setHistory(h => [...h.slice(0, navIndex), { san, color: turn }]);
+    setHistory(h => [...h.slice(0, navIndex), { 
+      san, 
+      lan,
+      color: turn, 
+      uci: from + to + (promoteTo || '') 
+    }]);
     setTimeline(tl => [...tl.slice(0, navIndex + 1), { position: nextPos, turn: nextTurn, castling: nextCastling, enPassantTarget: nextEP }]);
     setNavIndex(idx => idx + 1);
     
@@ -591,7 +635,17 @@ export const useChessGame = () => {
 
       if (moves.length === 0) return false;
 
-      const newHistory = moves.map(move => ({ san: move.san, color: move.color }));
+      const newHistory = moves.map(move => {
+        const pLetter = move.piece === 'p' ? '' : move.piece.toUpperCase();
+        const isCapture = move.flags.includes('c') || move.flags.includes('e');
+        const lan = `${pLetter}${move.from}${isCapture ? 'x' : '-'}${move.to}${move.promotion ? '=' + move.promotion.toUpperCase() : ''}`;
+        return { 
+          san: move.san, 
+          lan,
+          color: move.color, 
+          uci: move.from + move.to + (move.promotion || '') 
+        };
+      });
       
       const newTimeline = [{ position: initialPosition, turn: 'w', castling: { wK: true, wQ: true, bK: true, bQ: true }, enPassantTarget: null }];
       const tempGame = new Chess();
@@ -634,9 +688,33 @@ export const useChessGame = () => {
     }
   }, [analyzePosition]);
 
-  const lastKnownEval = useRef({ percent: 50, display: { text: "0.0", side: 'w' } });
+  const lastKnownEval = useRef({ percent: 50, display: { text: "0.00", side: 'w' } });
 
   const currentTurn = timeline[navIndex]?.turn || turn;
+
+  const navigateHistory = useCallback((direction) => {
+    setNavIndex(prev => {
+      if (direction === 'prev') return Math.max(0, prev - 1);
+      if (direction === 'next') return Math.min(timeline.length - 1, prev + 1);
+      if (direction === 'start') return 0;
+      if (direction === 'end') return timeline.length - 1;
+      return prev;
+    });
+  }, [timeline.length]);
+
+  useEffect(() => {
+     const handleKeyDown = (e) => {
+       if (e.key === 'ArrowLeft') {
+         e.preventDefault(); // Prevent page scroll
+         navigateHistory('prev');
+       } else if (e.key === 'ArrowRight') {
+         e.preventDefault(); // Prevent page scroll
+         navigateHistory('next');
+       }
+     };
+     window.addEventListener('keydown', handleKeyDown);
+     return () => window.removeEventListener('keydown', handleKeyDown);
+   }, [navigateHistory]);
 
   const { percent: evalPercent, display: displayScore } = useMemo(() => {
     const cur = analysis[navIndex];
@@ -681,13 +759,104 @@ export const useChessGame = () => {
       ? (turnOfAnalysis === 'w' ? 'b' : 'w')
       : (v >= 0 ? 'w' : 'b');
     
-    const displayScore = s.type === 'mate' ? `M${Math.abs(v)}` : (Math.floor(Math.abs(v) * 10) / 10).toFixed(1);
-    const display = { text: displayScore, side };
+    const displayScoreValue = s.type === 'mate' ? `M${Math.abs(v)}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+    const display = { text: displayScoreValue, side };
 
     const result = { percent, display };
     lastKnownEval.current = result;
     return result;
   }, [analysis, navIndex, currentTurn]);
+
+  const bestMovesList = useMemo(() => {
+    // Show best moves for the position BEFORE the current move was played
+    const targetIdx = navIndex > 0 ? navIndex - 1 : 0;
+    const cur = analysis[targetIdx];
+    if (!cur || !cur.lines) return [];
+    
+    const turnOfAnalysis = timeline[targetIdx]?.turn;
+    
+    return cur.lines.map(line => {
+      let v = line.score.type === 'cp' ? line.score.value / 100 : line.score.value;
+      if (turnOfAnalysis === 'b') v = -v; // White perspective
+      const scoreStr = line.score.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+      return {
+        move: line.pv.split(' ')[0], // UCI move
+        score: scoreStr
+      };
+    });
+  }, [analysis, navIndex, timeline]);
+
+  const prevEval = useMemo(() => {
+    if (navIndex === 0) return null;
+    const prev = analysis[navIndex - 1];
+    if (!prev || !prev.score) return null;
+    
+    const s = prev.score;
+    const turnOfAnalysis = timeline[navIndex - 1]?.turn;
+    let v = s.type === 'cp' ? s.value / 100 : s.value;
+    if (turnOfAnalysis === 'b') v = -v;
+    return s.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+  }, [analysis, navIndex, timeline]);
+
+  const playedMoveEval = useMemo(() => {
+    if (navIndex === 0) return null;
+    const prev = analysis[navIndex - 1];
+    if (!prev) return null;
+    
+    // Check if the move played is among the lines
+    const moveUCI = history[navIndex - 1]?.uci;
+    if (!moveUCI) return null;
+
+    const turnOfAnalysis = timeline[navIndex - 1]?.turn;
+
+    // Use specific playedMoveEval if available from backend
+    if (prev.playedMoveEval) {
+      let v = prev.playedMoveEval.type === 'cp' ? prev.playedMoveEval.value / 100 : prev.playedMoveEval.value;
+      if (turnOfAnalysis === 'b') v = -v;
+      return prev.playedMoveEval.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+    }
+
+    // Otherwise look for it in lines
+    const line = prev.lines && prev.lines.find(l => l.pv.startsWith(moveUCI));
+    if (line) {
+      let v = line.score.type === 'cp' ? line.score.value / 100 : line.score.value;
+      if (turnOfAnalysis === 'b') v = -v;
+      return line.score.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+    }
+
+    return null;
+  }, [analysis, navIndex, history, timeline]);
+
+  const legalMovesCount = useMemo(() => {
+    // Show legal moves available at the position BEFORE the current move was played
+    const targetIdx = navIndex > 0 ? navIndex - 1 : 0;
+    const entry = timeline[targetIdx];
+    if (!entry) return 0;
+
+    const pos = entry.position;
+    const t = entry.turn;
+    const cr = entry.castling;
+    const ep = entry.enPassantTarget;
+
+    let count = 0;
+    for (const sq of ALL_SQUARES) {
+      const piece = pos[sq];
+      if (piece && piece[0] === t) {
+        count += getLegalMoves(pos, sq, cr, ep).length;
+      }
+    }
+    return count;
+  }, [navIndex, timeline]);
+
+  const analysisProgress = useMemo(() => {
+    if (timeline.length === 0) return 100;
+    // Count as analyzed only if we have a score AND MultiPV lines (for depth 18)
+    const analyzedCount = timeline.filter((_, idx) => {
+      const a = analysis[idx];
+      return a && a.score && a.lines && a.lines.length > 0;
+    }).length;
+    return Math.round((analyzedCount / timeline.length) * 100);
+  }, [timeline, analysis]);
 
   return {
     position,
@@ -706,16 +875,28 @@ export const useChessGame = () => {
     orientation,
     setOrientation,
     analysis,
+    pipelineData,
     enPassantTarget,
     gameOver,
     boardWidth,
     boardContainerRef,
     onSquareClick,
     onPieceDrop,
-      resetBoard,
-      loadPGN,
-      evalPercent,
-      displayScore,
-      currentTurn,
-    };
+    resetBoard,
+    loadPGN,
+    evalPercent,
+    displayScore,
+    currentTurn,
+    currentFEN: positionToFEN(position, turn, castling, enPassantTarget),
+    fenAtMove: navIndex > 0 ? positionToFEN(timeline[navIndex - 1].position, timeline[navIndex - 1].turn, timeline[navIndex - 1].castling, timeline[navIndex - 1].enPassantTarget) : positionToFEN(timeline[0].position, timeline[0].turn, timeline[0].castling, timeline[0].enPassantTarget),
+    navigateHistory,
+    currentMove: history[navIndex - 1] || null,
+    bestMove: analysis[navIndex]?.move || analysis[navIndex]?.bestmove || (analysis[navIndex]?.lines?.[0]?.pv?.split(' ')?.[0]) || null,
+    winPercent: evalPercent,
+    bestMovesList,
+    prevEval,
+    playedMoveEval,
+    legalMovesCount,
+    analysisProgress,
   };
+};

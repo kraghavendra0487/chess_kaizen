@@ -61,7 +61,7 @@ function runPythonBridge(args) {
   });
 }
 
-function runEngineDirect({ fen, depth, movetime, multipv }) {
+function runEngineDirect({ fen, depth, movetime, multipv, searchmoves }) {
   return new Promise((resolve, reject) => {
     const exePath = path.join(__dirname, '..', 'stockfish', 'stockfish-windows-x86-64-avx2.exe');
     const proc = spawn(exePath);
@@ -75,7 +75,7 @@ function runEngineDirect({ fen, depth, movetime, multipv }) {
       if (reason instanceof Error) reject(reason);
       else resolve(reason);
     };
-    const timerMs = movetime ? Math.max(2000, parseInt(movetime, 10) + 2000) : Math.max(8000, (parseInt(depth || 12, 10) * 600));
+    const timerMs = movetime ? Math.max(2000, parseInt(movetime, 10) + 2000) : Math.max(12000, (parseInt(depth || 18, 10) * 800));
     const timer = setTimeout(() => {
       cleanup(new Error('Engine timeout'));
     }, timerMs);
@@ -109,8 +109,16 @@ function runEngineDirect({ fen, depth, movetime, multipv }) {
     }
     if (String(fen).trim().toLowerCase() === 'startpos') send('position startpos');
     else send(`position fen ${fen}`);
-    if (movetime) send(`go movetime ${parseInt(movetime, 10)}`);
-    else send(`go depth ${parseInt(depth || 12, 10)}`);
+    
+    let goCmd = 'go';
+    if (movetime) goCmd += ` movetime ${parseInt(movetime, 10)}`;
+    else goCmd += ` depth ${parseInt(depth || 18, 10)}`;
+    
+    if (searchmoves) {
+      goCmd += ` searchmoves ${searchmoves}`;
+    }
+    
+    send(goCmd);
   });
 }
 
@@ -173,20 +181,21 @@ function parseEngineLines(lines) {
 }
 
 app.post('/api/analyze', async (req, res) => {
-  const { fen, depth, movetime, multipv } = req.body || {};
+  const { fen, depth, movetime, multipv, played_move } = req.body || {};
   if (!fen) {
     res.status(400).json({ error: 'fen is required' });
     return;
   }
-  console.log('[ANALYZE]', { fen, depth, movetime, multipv });
-  const args = ['--fen', fen];
-  if (depth) args.push('--depth', String(depth));
-  if (movetime) args.push('--movetime', String(movetime));
+  console.log('[ANALYZE]', { fen, depth, movetime, multipv, played_move });
+  
   try {
     let result;
     if (parseInt(multipv || 0, 10) > 1) {
       result = await runEngineDirect({ fen, depth, movetime, multipv: parseInt(multipv, 10) });
     } else {
+      const args = ['--fen', fen];
+      if (depth) args.push('--depth', String(depth));
+      if (movetime) args.push('--movetime', String(movetime));
       try {
         result = await runPythonBridge(args);
       } catch (e) {
@@ -194,11 +203,64 @@ app.post('/api/analyze', async (req, res) => {
         result = await runEngineDirect({ fen, depth, movetime });
       }
     }
+
+    // If played_move is provided and NOT the best move, and not in the lines, fetch its specific eval
+    if (played_move && result.bestmove !== played_move) {
+      const alreadyInLines = result.lines && result.lines.some(l => l.pv.startsWith(played_move));
+      if (!alreadyInLines) {
+        console.log('[ANALYZE] Fetching specific eval for played move:', played_move);
+        const playedMoveResult = await runEngineDirect({ fen, depth: depth || 18, searchmoves: played_move });
+        result.playedMoveEval = playedMoveResult.score;
+      }
+    }
+
     console.log('[ANALYZE][OK]', result);
     res.json(result);
   } catch (e) {
     console.error('[ANALYZE][ERR]', e.message);
-    res.status(503).json({ error: e.message });
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/ai/pipeline', async (req, res) => {
+  const { fen } = req.body || {};
+  if (!fen) {
+    return res.status(400).json({ error: 'fen is required' });
+  }
+
+  const scriptPath = path.join(__dirname, 'chess_pipeline.py');
+  
+  const run = (cmd, cmdArgs) => {
+    return new Promise((resolve, reject) => {
+      execFile(cmd, cmdArgs, { timeout: 30000 }, (error, stdout, stderr) => {
+        if (error) {
+          console.error('[PIPELINE]', 'exec error', error.message, stderr);
+          reject(error);
+          return;
+        }
+        try {
+          const data = JSON.parse(stdout.trim());
+          resolve(data);
+        } catch (e) {
+          console.error('[PIPELINE]', 'invalid json', stdout);
+          reject(new Error('Invalid JSON from Pipeline'));
+        }
+      });
+    });
+  };
+
+  try {
+    let result;
+    try {
+      result = await run('python', [scriptPath, fen]);
+    } catch (e) {
+      console.warn('[PIPELINE] python failed, trying py -3');
+      result = await run('py', ['-3', scriptPath, fen]);
+    }
+    res.json(result);
+  } catch (e) {
+    console.error('[PIPELINE][ERR]', e.message);
+    res.status(500).json({ error: 'Pipeline failed', detail: e.message });
   }
 });
 

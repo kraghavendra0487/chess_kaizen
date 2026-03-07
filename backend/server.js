@@ -79,6 +79,37 @@ const server = http.createServer((req, res) => {
     })
     return
   }
+  if (req.method === 'POST' && req.url === '/ai/pipeline') {
+    let data = ''
+    req.on('data', chunk => { data += chunk })
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(data || '{}')
+        const fen = payload.fen
+        if (!fen) return sendJson(res, 400, { error: 'Missing fen' })
+        
+        const py = spawn('python', [
+          __dirname + '\\chess_pipeline.py',
+          fen
+        ], { stdio: ['ignore', 'pipe', 'pipe'] })
+        
+        let out = '', err = ''
+        py.stdout.on('data', d => { out += d.toString() })
+        py.stderr.on('data', d => { err += d.toString() })
+        py.on('close', code => {
+          if (code !== 0) return sendJson(res, 500, { error: 'Pipeline error', detail: err.trim() })
+          try {
+            return sendJson(res, 200, JSON.parse(out))
+          } catch (e) {
+            return sendJson(res, 500, { error: 'Invalid pipeline output', detail: out.trim() })
+          }
+        })
+      } catch (e) {
+        return sendJson(res, 400, { error: 'Invalid JSON' })
+      }
+    })
+    return
+  }
   res.writeHead(404, { 'Content-Type': 'text/plain' })
   res.end('Not found')
 })

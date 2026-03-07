@@ -38,9 +38,9 @@ const ChessBoardPage = () => {
   } = useChessGame();
 
   return (
-    <div className="flex flex-col flex-1 font-sans overflow-hidden p-4 lg:p-6">
+    <div className="flex flex-col flex-1 font-sans overflow-hidden p-4 lg:p-6 bg-white">
       <Header />
-      <main className="max-w-[1600px] mx-auto w-full flex gap-6 flex-1 min-h-0">
+      <main className="max-w-[1600px] mx-auto w-full flex gap-6 flex-1 min-h-0 justify-between">
         <LeftSidebar 
           history={history} 
           navIndex={navIndex} 

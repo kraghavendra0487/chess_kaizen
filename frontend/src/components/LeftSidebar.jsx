@@ -26,7 +26,7 @@ const LeftSidebar = ({ history, navIndex, setNavIndex, timeline, resetBoard, loa
   };
 
   return (
-    <aside className="w-64 flex flex-col gap-4 shrink-0">
+    <aside className="w-64 flex flex-col gap-4 shrink-0 h-full">
       <div className="bg-white border border-slate-200 rounded-2xl flex-1 flex flex-col overflow-hidden shadow-sm">
         <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
           <h2 className="font-bold text-[10px] uppercase tracking-widest text-slate-400">Move History</h2>
