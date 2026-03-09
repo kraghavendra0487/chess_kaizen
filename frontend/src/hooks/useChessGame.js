@@ -334,6 +334,11 @@ export const useChessGame = () => {
   const [enPassantTarget, setEnPassantTarget] = useState(null);
   const [gameOver, setGameOver] = useState(false);
 
+  // Analysis Queue & Worker
+  const [analysisQueue, setAnalysisQueue] = useState([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const analyzingRef = useRef(false);
+
   const boardContainerRef = useRef(null);
   const [boardWidth, setBoardWidth] = useState(560);
 
@@ -373,9 +378,9 @@ export const useChessGame = () => {
   }, []);
 
   const analyzePosition = useCallback(async (pos, t, cr, ep, idx) => {
-    // Prevent duplicate analysis if already complete (has score and lines)
+    // Prevent duplicate analysis if already complete
     const currentA = analysis[idx];
-    if (currentA && currentA.score && currentA.lines && currentA.lines.length > 0) return;
+    if (currentA && currentA.score && (currentA.lines?.length > 0 || currentA.depth === 0)) return;
 
     const fen = positionToFEN(pos, t, cr, ep);
     
@@ -409,30 +414,28 @@ export const useChessGame = () => {
     }
 
     try {
-      const moveAtThisPos = history[idx] || null;
+      const moveAtThisPos = idx > 0 ? history[idx - 1] : null;
       const played_move = moveAtThisPos ? moveAtThisPos.uci : null;
 
-      // Run both fetches in parallel
-      const [aRes, pRes] = await Promise.all([
-        fetch('http://localhost:5000/api/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fen, depth: 18, multipv: 5, played_move })
-        }),
-        fetch('http://localhost:5000/ai/pipeline', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fen })
-        })
-      ]);
-
-      const [aData, pData] = await Promise.all([aRes.json(), pRes.json()]);
+      const analyzeRes = await fetch('http://localhost:5000/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fen, depth: 16, multipv: 5, played_move })
+      });
+      const aData = await analyzeRes.json();
 
       setAnalysis(a => {
         const next = [...a];
         next[idx] = aData;
         return next;
       });
+
+      const pipelineRes = await fetch('http://localhost:5000/ai/pipeline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fen })
+      });
+      const pData = await pipelineRes.json();
 
       setPipelineData(p => {
         const next = [...p];
@@ -466,25 +469,57 @@ export const useChessGame = () => {
     setCastling(entry.castling);
     setEnPassantTarget(entry.enPassantTarget);
 
-    // Priority 1: Analyze current view if missing or incomplete (no MultiPV lines)
-    const currentA = analysis[navIndex];
-    const isComplete = currentA && currentA.score && currentA.lines && currentA.lines.length > 0;
-    
-    if (!isComplete) {
-      analyzePosition(entry.position, entry.turn, entry.castling, entry.enPassantTarget, navIndex);
-    }
+    // Update the queue with any missing indices
+    const missing = timeline
+      .map((_, idx) => idx)
+      .filter(idx => {
+        const a = analysis[idx];
+        const isComplete = a && a.score && (a.lines?.length > 0 || a.depth === 0);
+        return !isComplete && !analysisQueue.includes(idx);
+      });
 
-    // Priority 2: Background scan for any missing or incomplete analysis in history
-    const missingIdx = timeline.findIndex((_, idx) => {
-      const a = analysis[idx];
-      return !(a && a.score && a.lines && a.lines.length > 0);
-    });
-    
-    if (missingIdx !== -1 && missingIdx !== navIndex) {
-      const missingEntry = timeline[missingIdx];
-      analyzePosition(missingEntry.position, missingEntry.turn, missingEntry.castling, missingEntry.enPassantTarget, missingIdx);
+    if (missing.length > 0) {
+      setAnalysisQueue(q => {
+        const newItems = missing.filter(idx => !q.includes(idx));
+        if (newItems.length === 0) return q;
+        
+        let nextQ = [...q, ...newItems];
+        // Sort so the current view index is processed first, then others chronologically
+        return nextQ.sort((a, b) => {
+          if (a === navIndex) return -1;
+          if (b === navIndex) return 1;
+          return a - b;
+        });
+      });
     }
-  }, [navIndex, timeline, analyzePosition, analysis]);
+  }, [navIndex, timeline, analysis, analysisQueue]);
+
+  // SEQUENTIAL WORKER LOOP
+  useEffect(() => {
+    if (isAnalyzing || analysisQueue.length === 0) return;
+
+    const processNext = async () => {
+      const idx = analysisQueue[0];
+      const entry = timeline[idx];
+      
+      if (!entry) {
+        setAnalysisQueue(q => q.slice(1));
+        return;
+      }
+
+      setIsAnalyzing(true);
+      try {
+        await analyzePosition(entry.position, entry.turn, entry.castling, entry.enPassantTarget, idx);
+      } catch (e) {
+        console.error('Queue worker error', e);
+      } finally {
+        setAnalysisQueue(q => q.slice(1));
+        setIsAnalyzing(false);
+      }
+    };
+
+    processNext();
+  }, [isAnalyzing, analysisQueue, timeline, analyzePosition]);
 
   const aiInFlight = useRef(false);
   const lastAiMs = useRef(0);
@@ -532,7 +567,7 @@ export const useChessGame = () => {
     setNavIndex(idx => idx + 1);
     
     setAnalysis(a => a.slice(0, navIndex + 1));
-    analyzePosition(nextPos, nextTurn, nextCastling, nextEP, navIndex + 1);
+    setAnalysisQueue([]); // Clear queue for new moves
   }, [gameOver, position, enPassantTarget, castling, turn, navIndex, analyzePosition]);
 
   const requestAIMove = useCallback(async () => {
@@ -542,7 +577,7 @@ export const useChessGame = () => {
     aiInFlight.current = true;
     const now = Date.now();
     const gap = now - lastAiMs.current;
-    const waitMs = gap >= 1000 ? 0 : (1000 - gap);
+    const waitMs = gap >= 100 ? 0 : (100 - gap);
     if (waitMs > 0) {
       await new Promise(r => setTimeout(r, waitMs));
     }
@@ -624,6 +659,7 @@ export const useChessGame = () => {
     setNavIndex(0);
     setEnPassantTarget(null);
     setGameOver(false);
+    setAnalysisQueue([]); // Reset analysis queue
     lastKnownEval.current = { percent: 50, display: { text: "0.0", side: 'w' } };
   };
 
@@ -675,11 +711,7 @@ export const useChessGame = () => {
       setTimeline(newTimeline);
       setNavIndex(newTimeline.length - 1);
       setAnalysis(new Array(newTimeline.length).fill(null));
-
-      // Asynchronously analyze all positions from the loaded PGN
-      newTimeline.forEach((entry, index) => {
-        analyzePosition(entry.position, entry.turn, entry.castling, entry.enPassantTarget, index);
-      });
+      setAnalysisQueue([]); // Clear queue before loading new PGN
       
       return true;
     } catch (e) {
@@ -800,28 +832,38 @@ export const useChessGame = () => {
 
   const playedMoveEval = useMemo(() => {
     if (navIndex === 0) return null;
+    const current = analysis[navIndex];
     const prev = analysis[navIndex - 1];
-    if (!prev) return null;
     
-    // Check if the move played is among the lines
     const moveUCI = history[navIndex - 1]?.uci;
     if (!moveUCI) return null;
 
     const turnOfAnalysis = timeline[navIndex - 1]?.turn;
 
-    // Use specific playedMoveEval if available from backend
-    if (prev.playedMoveEval) {
-      let v = prev.playedMoveEval.type === 'cp' ? prev.playedMoveEval.value / 100 : prev.playedMoveEval.value;
+    // 1. Check current analysis for specific playedMoveEval (searchmoves)
+    if (current?.playedMoveEval) {
+      let v = current.playedMoveEval.type === 'cp' ? current.playedMoveEval.value / 100 : current.playedMoveEval.value;
       if (turnOfAnalysis === 'b') v = -v;
-      return prev.playedMoveEval.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+      return current.playedMoveEval.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
     }
 
-    // Otherwise look for it in lines
-    const line = prev.lines && prev.lines.find(l => l.pv.startsWith(moveUCI));
-    if (line) {
-      let v = line.score.type === 'cp' ? line.score.value / 100 : line.score.value;
-      if (turnOfAnalysis === 'b') v = -v;
-      return line.score.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+    // 2. Otherwise look for it in previous position's MultiPV lines
+    if (prev?.lines) {
+      const line = prev.lines.find(l => l.pv.startsWith(moveUCI));
+      if (line) {
+        let v = line.score.type === 'cp' ? line.score.value / 100 : line.score.value;
+        if (turnOfAnalysis === 'b') v = -v;
+        return line.score.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
+      }
+    }
+
+    // 3. Fallback to current position's main score
+    if (current?.score) {
+      const s = current.score;
+      const turnOfCurrent = timeline[navIndex]?.turn;
+      let v = s.type === 'cp' ? s.value / 100 : s.value;
+      if (turnOfCurrent === 'b') v = -v; // Convert to White perspective
+      return s.type === 'mate' ? `#${v}` : (v >= 0 ? '+' : '') + v.toFixed(2);
     }
 
     return null;
@@ -850,10 +892,10 @@ export const useChessGame = () => {
 
   const analysisProgress = useMemo(() => {
     if (timeline.length === 0) return 100;
-    // Count as analyzed only if we have a score AND MultiPV lines (for depth 18)
+    // Count as analyzed if we have a score AND either MultiPV lines or it's a terminal state (depth 0)
     const analyzedCount = timeline.filter((_, idx) => {
       const a = analysis[idx];
-      return a && a.score && a.lines && a.lines.length > 0;
+      return a && a.score && (a.lines?.length > 0 || a.depth === 0);
     }).length;
     return Math.round((analyzedCount / timeline.length) * 100);
   }, [timeline, analysis]);

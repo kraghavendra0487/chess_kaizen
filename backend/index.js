@@ -23,6 +23,8 @@ app.get('/api/hello', (req, res) => {
   res.json({ message: 'Hello from Node.js backend!' });
 });
 
+let workingPython = 'python';
+
 function runPythonBridge(args) {
   return new Promise((resolve, reject) => {
     const scriptPath = path.join(__dirname, '..', 'python', 'stockfish_bridge.py');
@@ -35,6 +37,7 @@ function runPythonBridge(args) {
         }
         try {
           const data = JSON.parse(stdout.trim());
+          workingPython = cmd; // Cache working command
           console.log('[PY]', 'result', data);
           resolve(data);
         } catch (e) {
@@ -43,19 +46,22 @@ function runPythonBridge(args) {
         }
       });
     };
-    execFile('python', [scriptPath, ...args], { timeout: 60000 }, (error, stdout) => {
+    
+    // Use cached working python command first
+    execFile(workingPython, [scriptPath, ...args], { timeout: 60000 }, (error, stdout) => {
       if (error) {
-        console.warn('[PY]', 'python not found, trying py -3');
-        run('py', ['-3', scriptPath, ...args]);
+        const fallback = workingPython === 'python' ? 'py' : 'python';
+        const fallbackArgs = workingPython === 'python' ? ['-3', scriptPath, ...args] : [scriptPath, ...args];
+        run(fallback, fallbackArgs);
         return;
       }
       try {
         const data = JSON.parse(stdout.trim());
-        console.log('[PY]', 'result', data);
         resolve(data);
       } catch {
-        console.warn('[PY]', 'fallback to py -3');
-        run('py', ['-3', scriptPath, ...args]);
+        const fallback = workingPython === 'python' ? 'py' : 'python';
+        const fallbackArgs = workingPython === 'python' ? ['-3', scriptPath, ...args] : [scriptPath, ...args];
+        run(fallback, fallbackArgs);
       }
     });
   });
@@ -75,7 +81,7 @@ function runEngineDirect({ fen, depth, movetime, multipv, searchmoves }) {
       if (reason instanceof Error) reject(reason);
       else resolve(reason);
     };
-    const timerMs = movetime ? Math.max(2000, parseInt(movetime, 10) + 2000) : Math.max(12000, (parseInt(depth || 18, 10) * 800));
+    const timerMs = movetime ? Math.max(2000, parseInt(movetime, 10) + 2000) : Math.max(12000, (parseInt(depth || 16, 10) * 800));
     const timer = setTimeout(() => {
       cleanup(new Error('Engine timeout'));
     }, timerMs);
@@ -101,24 +107,22 @@ function runEngineDirect({ fen, depth, movetime, multipv, searchmoves }) {
       }
     });
     const send = (cmd) => proc.stdin.write(cmd + '\n');
-    send('uci');
-    send('isready');
-    send('ucinewgame');
+    let setupCmds = 'uci\nisready\nucinewgame\n';
     if (parseInt(multipv || 0, 10) > 1) {
-      send(`setoption name MultiPV value ${parseInt(multipv, 10)}`);
+      setupCmds += `setoption name MultiPV value ${parseInt(multipv, 10)}\n`;
     }
-    if (String(fen).trim().toLowerCase() === 'startpos') send('position startpos');
-    else send(`position fen ${fen}`);
+    if (String(fen).trim().toLowerCase() === 'startpos') setupCmds += 'position startpos\n';
+    else setupCmds += `position fen ${fen}\n`;
     
     let goCmd = 'go';
     if (movetime) goCmd += ` movetime ${parseInt(movetime, 10)}`;
-    else goCmd += ` depth ${parseInt(depth || 18, 10)}`;
+    else goCmd += ` depth ${parseInt(depth || 17, 10)}`;
     
     if (searchmoves) {
       goCmd += ` searchmoves ${searchmoves}`;
     }
     
-    send(goCmd);
+    send(setupCmds + goCmd);
   });
 }
 
@@ -209,7 +213,7 @@ app.post('/api/analyze', async (req, res) => {
       const alreadyInLines = result.lines && result.lines.some(l => l.pv.startsWith(played_move));
       if (!alreadyInLines) {
         console.log('[ANALYZE] Fetching specific eval for played move:', played_move);
-        const playedMoveResult = await runEngineDirect({ fen, depth: depth || 18, searchmoves: played_move });
+        const playedMoveResult = await runEngineDirect({ fen, depth: depth || 16, searchmoves: played_move });
         result.playedMoveEval = playedMoveResult.score;
       }
     }
@@ -252,10 +256,11 @@ app.post('/ai/pipeline', async (req, res) => {
   try {
     let result;
     try {
-      result = await run('python', [scriptPath, fen]);
+      result = await run(workingPython, [scriptPath, fen]);
     } catch (e) {
-      console.warn('[PIPELINE] python failed, trying py -3');
-      result = await run('py', ['-3', scriptPath, fen]);
+      const fallback = workingPython === 'python' ? 'py' : 'python';
+      const fallbackArgs = workingPython === 'python' ? ['-3', scriptPath, fen] : [scriptPath, fen];
+      result = await run(fallback, fallbackArgs);
     }
     res.json(result);
   } catch (e) {

@@ -9,6 +9,93 @@ import EvaluationBar from './components/EvaluationBar';
 import DataPipelineTable from './components/DataPipelineTable';
 import { Chessboard } from 'react-chessboard';
 
+// ── MOVE CLASSIFIER v1 ────────────────────────────────────────────────────
+// All WP values are from the MOVER's perspective (0 to 1).
+// wp_loss > 0 means the move was worse than keeping the position.
+// mover_gap = Line1_eval - played_eval (mover perspective). 0 = played best move.
+// gap_l1l2 = spread between Line1 and Line2 evals (mover perspective).
+// played_rank = 1-5 if move is in top 5 MultiPV lines, null if not.
+function classifyMove({
+  wp_loss,      // number: WP(before) - WP(after), mover perspective, positive = worse
+  wp_before,    // number: mover's win probability BEFORE the move (0-1)
+  wp_after,     // number: mover's win probability AFTER the move (0-1)
+  mover_gap,    // number: Line1_eval - played_eval (mover perspective). 0 = perfect.
+  played_rank,  // number|null: rank in top-5 lines (1=best), or null if not in top 5
+  gap_l1l2,     // number: Line1_eval - Line2_eval (mover perspective). Large = Line1 is clearly best.
+  legal_count,  // number: total legal moves available before this move was played
+  is_top1       // boolean: true if played move = engine's top choice
+}) {
+  const wl  = wp_loss   ?? 0;
+  const wpb = wp_before ?? 0.5;
+  const wpa = wp_after  ?? 0.5;
+  const g   = mover_gap ?? 0;
+  const gll = gap_l1l2  ?? 0;
+  const rank = played_rank; // null or 1-5
+
+  // ── 1. FORCED ─────────────────────────────────────────────────────────────
+  // Only one legal move available — not a choice, no classification possible
+  if (legal_count === 1) return 'forced';
+
+  // ── 2. BLUNDER (catastrophic loss) ────────────────────────────────────────
+  // Losing more than 60% win probability in one move
+  if (wl > 0.60) return 'blunder';
+  // Was winning (≥70%), lost a lot AND now losing (<45%)
+  if (wl > 0.25 && wpb >= 0.70 && wpa < 0.45) return 'blunder';
+
+  // ── 3. MISS (had winning position, dropped it) ────────────────────────────
+  // chess.com's "Miss": player had a clearly winning position and failed to
+  // press the advantage or missed a winning resource, but didn't blunder outright
+  if (wpb >= 0.75 && wl >= 0.20 && wpa >= 0.55) return 'miss';
+  if (wpb >= 0.75 && wl >= 0.10 && wpa >= 0.50) return 'miss';
+  if (wpb >= 0.60 && wpa <= 0.45 && wl >= 0.13) return 'miss';
+  if (wpb >= 0.55 && wl >= 0.18) return 'miss';
+  if (wpb < 0.45  && wl >= 0.20) return 'miss'; // was losing, went even more losing
+
+  // ── 4. BLUNDER (large loss into losing position) ──────────────────────────
+  if (wl > 0.20 && wpa < 0.35) return 'blunder';
+
+  // ── 5. GREAT MOVE (clearly the only winning move, massive gap to alternatives)
+  // gll ≥ 3.5 means Line1 is 3.5 pawns better than Line2 — this move is THE move
+  if (is_top1 && g === 0 && gll >= 3.5) return 'great move';
+
+  // ── 6. RANK-BASED CLASSIFICATION ──────────────────────────────────────────
+  // When played move IS in top-5 lines, use rank + gap to engine best
+  if (is_top1 && g === 0) return 'best';
+
+  if (rank === 2) {
+    if (g <= 0.10) return 'best';       // so close to best it's essentially equal
+    if (g <= 0.55) return 'excellent';  // good move, slightly inferior
+    return 'good';                       // noticeably worse but not an error
+  }
+
+  if (rank === 3) {
+    if (g <= 0.10) return 'excellent';
+    if (g <= 0.55) return 'good';
+    if (g <= 1.60) return 'inaccuracy';
+    return 'mistake';
+  }
+
+  if (rank === 4) {
+    if (g <= 0.85) return 'inaccuracy';
+    return 'mistake';
+  }
+
+  if (rank === 5) {
+    if (g <= 0.25) return 'excellent';
+    if (g <= 0.60) return 'good';
+    return 'inaccuracy';
+  }
+
+  // ── 7. NOT IN TOP 5 — use exact mover_gap (from played_move searchmoves eval) ──
+  // This path uses the exact Stockfish eval of the played move vs engine best
+  if (g <= 0.50) return 'good';
+  if (g <= 0.70) return wl > 0.07 ? 'inaccuracy' : 'good';
+  if (g <= 1.20) return 'inaccuracy';
+  if (g <= 2.50) return 'mistake';
+  return 'blunder';
+}
+// ── END CLASSIFIER ─────────────────────────────────────────────────────────
+
 const AnalyzePage = () => {
   const {
     position,
@@ -135,7 +222,8 @@ const AnalyzePage = () => {
       'Line 4 Eval',
       'Line 4 Sequence',
       'Line 5 Eval',
-      'Line 5 Sequence'
+      'Line 5 Sequence',
+      'Move Classification'
     ];
 
     const dataRows = timeline.map((entry, idx) => {
@@ -145,7 +233,8 @@ const AnalyzePage = () => {
       
       const data = analysis[idx];
       const prevData = idx > 0 ? analysis[idx - 1] : null;
-      const pipe = pipelineData[idx]?.tables || {};
+      const targetIdx = idx > 0 ? idx - 1 : 0;
+      const pipe = pipelineData[targetIdx]?.tables || {};
 
       // Re-calculating FENs for each row accurately
       const rowFenAfter = positionToFEN(entry.position, entry.turn, entry.castling, entry.enPassantTarget);
@@ -166,8 +255,8 @@ const AnalyzePage = () => {
         const moveUCI = history[idx - 1]?.uci;
         let pEval = null;
         if (moveUCI) {
-          if (idx > 0 && analysis[idx - 1]?.playedMoveEval) {
-             const pme = analysis[idx - 1].playedMoveEval;
+          if (data?.playedMoveEval) {
+             const pme = data.playedMoveEval;
              let val = pme.type === 'cp' ? pme.value / 100 : pme.value;
              if (timeline[idx-1].turn === 'b') val = -val;
              pEval = pme.type === 'mate' ? `#${val}` : (val >= 0 ? '+' : '') + val.toFixed(2);
@@ -198,14 +287,11 @@ const AnalyzePage = () => {
           let v = s.type === 'cp' ? s.value / 100 : s.value;
           if (turnOfAnalysis === 'b') v = -v;
           let winPct;
-          if (s.type === 'mate') winPct = v > 0 ? 100 : 0;
-          else {
-            if (v >= 8) winPct = 100;
-            else if (v >= 4) winPct = 90 + ((v - 4) / 4) * 10;
-            else if (v >= 0) winPct = 50 + (v / 4) * 40;
-            else if (v >= -4) winPct = 10 + ((v + 4) / 4) * 40;
-            else if (v >= -8) winPct = 0 + ((v + 8) / 4) * 10;
-            else winPct = 0;
+          if (s.type === 'mate') {
+            winPct = v > 0 ? 100 : 0;
+          } else {
+            // chess.com logistic formula
+            winPct = (1 / (1 + Math.pow(10, -v * 100 / 400))) * 100;
           }
           winPctStr = winPct.toFixed(1) + '%';
         }
@@ -215,8 +301,82 @@ const AnalyzePage = () => {
       const pNum = parseFloat(evalBeforeMove.replace('#', '100')) || 0;
       delta = (cNum - pNum).toFixed(2);
 
+      // ── CLASSIFIER INPUTS ──────────────────────────────────────────────────────
+
+      // Logistic Win Probability helper (chess.com formula)
+      const logisticWP = (evalPawns) => {
+        const v = parseFloat(evalPawns) || 0;
+        return 1 / (1 + Math.pow(10, -v * 100 / 400));
+      };
+
+      // Eval numbers (White perspective, pawns)
+      const playedEvalNum  = parseFloat(playedEvalStr)  || 0;
+      const evalBeforeNum  = parseFloat(evalBeforeMove) || 0;
+
+      // Absolute win probabilities (White perspective)
+      const wpAfterWhite  = logisticWP(playedEvalNum);
+      const wpBeforeWhite = logisticWP(evalBeforeNum);
+
+      // Mover's win probability (flip for Black)
+      const moverWPBefore = actualTurn === 'w' ? wpBeforeWhite : (1 - wpBeforeWhite);
+      const moverWPAfter  = actualTurn === 'w' ? wpAfterWhite  : (1 - wpAfterWhite);
+      const moverWPLoss   = moverWPBefore - moverWPAfter; // positive = bad move
+
+      // Find played move rank in top-5 lines
+      const linesData   = analysis[targetIdx]?.lines || [];
+      const turnAtTarget = timeline[targetIdx]?.turn || 'w';
+      let playedRank = null;
+      for (let li = 0; li < linesData.length; li++) {
+        if (moveData.uci && linesData[li].pv && linesData[li].pv.startsWith(moveData.uci)) {
+          playedRank = li + 1;
+          break;
+        }
+      }
+      const isTop1 = playedRank === 1;
+
+      // Line 1 eval (White perspective)
+      const l1Raw  = linesData[0]
+        ? (linesData[0].score.type === 'cp' ? linesData[0].score.value / 100 : linesData[0].score.value)
+        : 0;
+      const l1Eval = turnAtTarget === 'b' ? -l1Raw : l1Raw; // convert to White perspective
+
+      // Line 2 eval (White perspective)
+      const l2Raw  = linesData[1]
+        ? (linesData[1].score.type === 'cp' ? linesData[1].score.value / 100 : linesData[1].score.value)
+        : l1Raw;
+      const l2Eval = turnAtTarget === 'b' ? -l2Raw : l2Raw;
+
+      // Mover gap: how far played move is from engine best (mover perspective)
+      // positive = played worse than best
+      const moverGap = actualTurn === 'w'
+        ? l1Eval - playedEvalNum
+        : playedEvalNum - l1Eval;  // for Black: if playedEvalNum is higher (less negative) than l1, that's worse
+
+      // Gap between Line1 and Line2 (mover perspective) — measures uniqueness of best move
+      const gapL1L2 = actualTurn === 'w'
+        ? l1Eval - l2Eval
+        : l2Eval - l1Eval;
+
+      // Legal move count (from pipeline of before-move position)
+      const legalCount = pipelineData[targetIdx]?.tables?.t7?.legal_moves?.length || 0;
+
+      // Run classifier
+      const moveClassification = idx === 0
+        ? '—'  // Starting position row has no move
+        : classifyMove({
+            wp_loss:     moverWPLoss,
+            wp_before:   moverWPBefore,
+            wp_after:    moverWPAfter,
+            mover_gap:   moverGap,
+            played_rank: playedRank,
+            gap_l1l2:    gapL1L2,
+            legal_count: legalCount,
+            is_top1:     isTop1
+          });
+
+      // ── END CLASSIFIER INPUTS ──────────────────────────────────────────────────
+
       // Best Moves Alternatives (At Move) - from previous position
-      const targetIdx = idx > 0 ? idx - 1 : 0;
       const altData = analysis[targetIdx];
       const alternatives = altData?.lines?.map(l => {
         let lv = l.score.type === 'cp' ? l.score.value / 100 : l.score.value;
@@ -294,7 +454,7 @@ const AnalyzePage = () => {
         pipe.t16?.winning_plan || 'N/A',
       ];
 
-      return [...baseInfo, ...pipelineInfo, ...multiPVDetails];
+      return [...baseInfo, ...pipelineInfo, ...multiPVDetails, moveClassification];
     });
 
     const csvContent = [
@@ -394,7 +554,8 @@ const AnalyzePage = () => {
       'Line 4 Eval',
       'Line 4 Sequence',
       'Line 5 Eval',
-      'Line 5 Sequence'
+      'Line 5 Sequence',
+      'Move Classification'
     ];
 
     const dataRows = timeline.map((entry, idx) => {
@@ -404,7 +565,8 @@ const AnalyzePage = () => {
       
       const data = analysis[idx];
       const prevData = idx > 0 ? analysis[idx - 1] : null;
-      const pipe = pipelineData[idx]?.tables || {};
+      const targetIdx = idx > 0 ? idx - 1 : 0;
+      const pipe = pipelineData[targetIdx]?.tables || {};
 
       const rowFenAfter = positionToFEN(entry.position, entry.turn, entry.castling, entry.enPassantTarget);
       const rowFenBefore = idx > 0 
@@ -424,8 +586,8 @@ const AnalyzePage = () => {
         const moveUCI = history[idx - 1]?.uci;
         let pEval = null;
         if (moveUCI) {
-          if (idx > 0 && analysis[idx - 1]?.playedMoveEval) {
-             const pme = analysis[idx - 1].playedMoveEval;
+          if (data?.playedMoveEval) {
+             const pme = data.playedMoveEval;
              let val = pme.type === 'cp' ? pme.value / 100 : pme.value;
              if (timeline[idx-1].turn === 'b') val = -val;
              pEval = pme.type === 'mate' ? `#${val}` : (val >= 0 ? '+' : '') + val.toFixed(2);
@@ -456,14 +618,11 @@ const AnalyzePage = () => {
           let v = s.type === 'cp' ? s.value / 100 : s.value;
           if (turnOfAnalysis === 'b') v = -v;
           let winPct;
-          if (s.type === 'mate') winPct = v > 0 ? 100 : 0;
-          else {
-            if (v >= 8) winPct = 100;
-            else if (v >= 4) winPct = 90 + ((v - 4) / 4) * 10;
-            else if (v >= 0) winPct = 50 + (v / 4) * 40;
-            else if (v >= -4) winPct = 10 + ((v + 4) / 4) * 40;
-            else if (v >= -8) winPct = 0 + ((v + 8) / 4) * 10;
-            else winPct = 0;
+          if (s.type === 'mate') {
+            winPct = v > 0 ? 100 : 0;
+          } else {
+            // chess.com logistic formula
+            winPct = (1 / (1 + Math.pow(10, -v * 100 / 400))) * 100;
           }
           winPctStr = winPct.toFixed(1) + '%';
         }
@@ -473,7 +632,81 @@ const AnalyzePage = () => {
       const pNum = parseFloat(evalBeforeMove.replace('#', '100')) || 0;
       delta = (cNum - pNum).toFixed(2);
 
-      const targetIdx = idx > 0 ? idx - 1 : 0;
+      // ── CLASSIFIER INPUTS ──────────────────────────────────────────────────────
+
+      // Logistic Win Probability helper (chess.com formula)
+      const logisticWP = (evalPawns) => {
+        const v = parseFloat(evalPawns) || 0;
+        return 1 / (1 + Math.pow(10, -v * 100 / 400));
+      };
+
+      // Eval numbers (White perspective, pawns)
+      const playedEvalNum  = parseFloat(playedEvalStr)  || 0;
+      const evalBeforeNum  = parseFloat(evalBeforeMove) || 0;
+
+      // Absolute win probabilities (White perspective)
+      const wpAfterWhite  = logisticWP(playedEvalNum);
+      const wpBeforeWhite = logisticWP(evalBeforeNum);
+
+      // Mover's win probability (flip for Black)
+      const moverWPBefore = actualTurn === 'w' ? wpBeforeWhite : (1 - wpBeforeWhite);
+      const moverWPAfter  = actualTurn === 'w' ? wpAfterWhite  : (1 - wpAfterWhite);
+      const moverWPLoss   = moverWPBefore - moverWPAfter; // positive = bad move
+
+      // Find played move rank in top-5 lines
+      const linesData   = analysis[targetIdx]?.lines || [];
+      const turnAtTarget = timeline[targetIdx]?.turn || 'w';
+      let playedRank = null;
+      for (let li = 0; li < linesData.length; li++) {
+        if (moveData.uci && linesData[li].pv && linesData[li].pv.startsWith(moveData.uci)) {
+          playedRank = li + 1;
+          break;
+        }
+      }
+      const isTop1 = playedRank === 1;
+
+      // Line 1 eval (White perspective)
+      const l1Raw  = linesData[0]
+        ? (linesData[0].score.type === 'cp' ? linesData[0].score.value / 100 : linesData[0].score.value)
+        : 0;
+      const l1Eval = turnAtTarget === 'b' ? -l1Raw : l1Raw; // convert to White perspective
+
+      // Line 2 eval (White perspective)
+      const l2Raw  = linesData[1]
+        ? (linesData[1].score.type === 'cp' ? linesData[1].score.value / 100 : linesData[1].score.value)
+        : l1Raw;
+      const l2Eval = turnAtTarget === 'b' ? -l2Raw : l2Raw;
+
+      // Mover gap: how far played move is from engine best (mover perspective)
+      // positive = played worse than best
+      const moverGap = actualTurn === 'w'
+        ? l1Eval - playedEvalNum
+        : playedEvalNum - l1Eval;  // for Black: if playedEvalNum is higher (less negative) than l1, that's worse
+
+      // Gap between Line1 and Line2 (mover perspective) — measures uniqueness of best move
+      const gapL1L2 = actualTurn === 'w'
+        ? l1Eval - l2Eval
+        : l2Eval - l1Eval;
+
+      // Legal move count (from pipeline of before-move position)
+      const legalCount = pipelineData[targetIdx]?.tables?.t7?.legal_moves?.length || 0;
+
+      // Run classifier
+      const moveClassification = idx === 0
+        ? '—'  // Starting position row has no move
+        : classifyMove({
+            wp_loss:     moverWPLoss,
+            wp_before:   moverWPBefore,
+            wp_after:    moverWPAfter,
+            mover_gap:   moverGap,
+            played_rank: playedRank,
+            gap_l1l2:    gapL1L2,
+            legal_count: legalCount,
+            is_top1:     isTop1
+          });
+
+      // ── END CLASSIFIER INPUTS ──────────────────────────────────────────────────
+
       const altData = analysis[targetIdx];
       const alternatives = altData?.lines?.map(l => {
         let lv = l.score.type === 'cp' ? l.score.value / 100 : l.score.value;
@@ -551,7 +784,7 @@ const AnalyzePage = () => {
         pipe.t16?.winning_plan || 'N/A',
       ];
 
-      return [...baseInfo, ...pipelineInfo, ...multiPVDetails];
+      return [...baseInfo, ...pipelineInfo, ...multiPVDetails, moveClassification];
     });
 
     const ws = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
